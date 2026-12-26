@@ -26,6 +26,7 @@ import {
   type GitOpsProvider,
   type HealthSnapshot,
   type IssueSummary,
+  type ListPullRequestsOptions,
   type NormalisedRepo,
   type OrgRollup,
   type Pipeline,
@@ -94,6 +95,8 @@ interface BbPr {
   updated_on: string;
   closed_on?: string;
   links?: { html?: { href?: string } };
+  source?: { branch?: { name?: string }; commit?: { hash?: string } };
+  destination?: { branch?: { name?: string } };
 }
 
 interface BbPipeline {
@@ -233,6 +236,10 @@ export class BitbucketProvider implements GitOpsProvider {
         : undefined,
       url: p.links?.html?.href ?? "",
       labels: [],
+      headBranch: p.source?.branch?.name || undefined,
+      headSha: p.source?.commit?.hash || undefined,
+      baseBranch: p.destination?.branch?.name || undefined,
+      closedAt: state === "open" ? undefined : p.closed_on,
     };
   }
 
@@ -406,19 +413,32 @@ export class BitbucketProvider implements GitOpsProvider {
 
   async listPullRequests(
     fqn: string,
-    opts?: { state?: "open" | "closed" | "all"; limit?: number },
+    opts?: ListPullRequestsOptions,
   ): Promise<PullRequest[]> {
-    const stateMap: Record<string, string> = {
-      open: "OPEN",
-      closed: "MERGED,DECLINED",
-      all: "OPEN,MERGED,DECLINED,SUPERSEDED",
+    const stateMap: Record<string, string[]> = {
+      open: ["OPEN"],
+      closed: ["MERGED", "DECLINED"],
+      all: ["OPEN", "MERGED", "DECLINED", "SUPERSEDED"],
     };
-    const state = stateMap[opts?.state ?? "open"] ?? "OPEN";
+    const states = stateMap[opts?.state ?? "open"] ?? ["OPEN"];
     const limit = Math.max(1, Math.min(opts?.limit ?? 30, 50));
+    // Bitbucket takes one `state` parameter per state; a comma-separated
+    // value is not a supported filter.
+    const params = new URLSearchParams();
+    for (const st of states) params.append("state", st);
+    params.set("pagelen", String(limit));
+    const head = opts?.headBranch;
+    if (head) {
+      // Branch names are validated by the gitops manager; escape quotes
+      // and backslashes anyway because this is Bitbucket's query language.
+      const quoted = head.replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+      params.set("q", `source.branch.name="${quoted}"`);
+    }
     const data = await this.rest<BbPaged<BbPr>>(
-      `/repositories/${fqn}/pullrequests?state=${state}&pagelen=${limit}`,
+      `/repositories/${fqn}/pullrequests?${params.toString()}`,
     );
-    return data.values.map((p) => this.mapPr(p));
+    const prs = data.values.map((p) => this.mapPr(p));
+    return head ? prs.filter((p) => p.headBranch === head) : prs;
   }
 
   async getPullRequest(fqn: string, id: number): Promise<PullRequest> {
